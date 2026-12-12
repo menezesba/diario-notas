@@ -927,8 +927,8 @@ header{gap:12px;padding:12px 18px}
         <option value="media">Média Aritmética (Divide pelas avaliações)</option>
       </select>
     </div>
-    <div class="field"><label>Período inicial</label><input id="periodoIni" type="date" onchange="salvarDiarioAtual()"></div>
-    <div class="field"><label>Período final</label><input id="periodoFim" type="date" onchange="salvarDiarioAtual()"></div>
+    <div class="field"><label>Período inicial</label><input id="periodoIni" type="date" onchange="salvarPeriodoAtual()"></div>
+    <div class="field"><label>Período final</label><input id="periodoFim" type="date" onchange="salvarPeriodoAtual()"></div>
     <div class="field field-nota-min"><label>Nota mínima para aprovação</label><input id="notaMin" type="number" min="0" max="10" step="0.1" value="6" onchange="salvarDiarioAtual();render()"></div>
   </div>
 </div>
@@ -1704,6 +1704,7 @@ let nuvemPendente = null;
 let nuvemCallbacksPendentes = [];
 let contaNuvemCarregada = false;
 let erroUltimaNuvem = '';
+let tentativasNuvem = 0;
 
 function corrigirDisciplinasVazadasEntreCursos(){
   // Compatibilidade com versões anteriores. Não apaga disciplinas cadastradas pelo professor.
@@ -1733,7 +1734,7 @@ function processarFilaNuvem(){
   const cbs=nuvemCallbacksPendentes.splice(0); nuvemSalvando=true;
   if($id('badgeUsuario')) $id('badgeUsuario').textContent='☁️ Salvando na nuvem...';
   window.firebaseSalvarEstado(json).then(async()=>{
-    nuvemSalvando=false; erroUltimaNuvem='';
+    nuvemSalvando=false; erroUltimaNuvem=''; tentativasNuvem=0;
     if(ehContaAdministradoraAtual() && typeof window.firebaseSalvarEstruturaCompartilhada==='function'){
       try{
         await window.firebaseSalvarEstruturaCompartilhada(montarEstruturaAcademicaCompartilhada());
@@ -1751,6 +1752,16 @@ function processarFilaNuvem(){
     if($id('badgeUsuario')) $id('badgeUsuario').textContent='⚠️ Erro ao salvar na nuvem';
     cbs.forEach(cb=>{try{cb(false,erroUltimaNuvem)}catch(e){}});
     if(nuvemPendente===null) nuvemPendente=json;
+    // Uma falha de rede não pode deixar a nuvem com notas antigas para
+    // sempre: tenta de novo sozinho depois de alguns segundos. Antes
+    // deste conserto a gravação falha ficava parada na fila até a
+    // próxima edição; se a aba fosse fechada, a nuvem ficava com as
+    // notas antigas e, na próxima abertura, o aplicativo carregava a
+    // cópia antiga — a nota parecia ter "mudado sozinha".
+    if(tentativasNuvem < 5){
+      tentativasNuvem++;
+      setTimeout(()=>{ try{ processarFilaNuvem(); }catch(e){} }, 5000);
+    }
   });
 }
 
@@ -2175,6 +2186,14 @@ function trocarInstituicaoSeNecessario(){
     anterior.alunos = copiarProfundo(estado.alunos || []);
     anterior.avaliacoes = copiarProfundo(estado.avaliacoes || []);
     anterior.detalhesAvaliacoes = copiarProfundo(estado.detalhesAvaliacoes || []);
+    // O período e os demais campos do cabeçalho pertencem só à
+    // disciplina que está na tela; congelar aqui evita que vazem para
+    // a instituição/disciplina seguinte.
+    anterior.periodoIni = $id('periodoIni')?.value || '';
+    anterior.periodoFim = $id('periodoFim')?.value || '';
+    anterior.tipoCalculo = $id('tipoCalculo')?.value || 'soma';
+    anterior.notaMin = $id('notaMin')?.value || '6';
+    anterior.professor = $id('professor')?.value || '';
   }
 
   salvarDadosDaInstituicaoAtiva();
@@ -2684,6 +2703,23 @@ function atualizarCabecalho(){
   $id('pdfDataEmissao').textContent = `Irecê - BA, ${hoje.getDate()} de ${meses[hoje.getMonth()]} de ${hoje.getFullYear()}.`;
 }
 
+// O período inicial/final é salvo sempre no diário que está na tela,
+// com a chave capturada no momento da alteração. Assim o período de
+// uma disciplina nunca vaza para a disciplina seguinte, mesmo que a
+// troca de disciplina aconteça logo depois de digitar a data.
+function salvarPeriodoAtual(){
+  const chave = diarioAtivo || chaveDiario();
+  if(!chave || chave === '¦¦¦') return;
+  const d = estado.diarios[chave];
+  if(d){
+    d.periodoIni = $id('periodoIni')?.value || '';
+    d.periodoFim = $id('periodoFim')?.value || '';
+    salvarLocal();
+  } else {
+    salvarDiarioAtual();
+  }
+}
+
 function salvarDiarioSemReconstruir(){
   const chave = diarioAtivo || chaveDiario();
   if(!chave || chave === '¦¦¦') return;
@@ -2817,6 +2853,12 @@ function atualizarNomeDisciplinaSelecionada(){
 }
 
 function trocarSelecao(perguntarDisciplinaFechada = false){
+  // Cancela um salvamento de nota que ainda estava aguardando (450 ms):
+  // as notas da disciplina anterior já são congeladas no bloco de
+  // proteção abaixo, então o temporizador não pode disparar depois,
+  // com a nova disciplina ativa.
+  clearTimeout(temporizadorSalvamentoNotas);
+  temporizadorSalvamentoNotas = null;
   trocarInstituicaoSeNecessario();
   normalizarEstruturasPorCurso();
   corrigirDisciplinasVazadasEntreCursos();
@@ -2881,6 +2923,19 @@ function trocarSelecao(perguntarDisciplinaFechada = false){
     disciplinaAnterior.alunos = JSON.parse(JSON.stringify(estado.alunos || []));
     disciplinaAnterior.avaliacoes = [...(estado.avaliacoes || [])];
     disciplinaAnterior.detalhesAvaliacoes = JSON.parse(JSON.stringify(estado.detalhesAvaliacoes || []));
+    // Os campos do cabeçalho (período, tipo de cálculo, nota mínima e
+    // professor) pertencem SOMENTE à disciplina que está na tela. Eles
+    // precisam ser congelados aqui junto com as notas: neste momento os
+    // campos do formulário ainda mostram a disciplina anterior, pois a
+    // nova disciplina só é carregada nos campos depois deste bloco.
+    // Antes deste conserto só alunos, avaliações e detalhes eram
+    // congelados — o período digitado podia se perder ou aparecer na
+    // disciplina seguinte.
+    disciplinaAnterior.periodoIni = $id('periodoIni')?.value || '';
+    disciplinaAnterior.periodoFim = $id('periodoFim')?.value || '';
+    disciplinaAnterior.tipoCalculo = $id('tipoCalculo')?.value || 'soma';
+    disciplinaAnterior.notaMin = $id('notaMin')?.value || '6';
+    disciplinaAnterior.professor = $id('professor')?.value || '';
     // Mantém os dados próprios da disciplina anterior, sem usar os valores
     // recém-selecionados no formulário.
     try { salvarLocal(); } catch(e) {}
@@ -4085,7 +4140,7 @@ function render(){
       let inp = document.createElement('input');
       inp.type = 'text';
       inp.inputMode = 'decimal';
-      inp.setAttribute('placeholder', '0,0');
+      inp.setAttribute('placeholder', '');
       inp.setAttribute('aria-label', `Nota da avaliação ${j + 1} de ${(a.nome || 'aluno')}`);
       inp.value = a.notas[j] !== undefined && a.notas[j] !== null && String(a.notas[j]).trim() !== ''
         ? String(a.notas[j]).replace('.', ',') : '';
@@ -4110,7 +4165,39 @@ function render(){
 
 
       inp.addEventListener('input', e => {
-        const texto = String(e.target.value || '').replace(',', '.').trim();
+        const bruto = String(e.target.value || '');
+        // Máscara automática de decimal: digitar "5" -> "5,0"; digitar "1" em
+        // seguida -> "5,1"; digitar "1" e "0" -> "10,0". Quem digitar com
+        // vírgula/ponto ("4,5") continua no caminho normal. A validação final
+        // (limite 0 a 10 e uma casa decimal) continua no evento blur existente.
+        const soDigitos = /^\d+$/.test(bruto);
+        const comDecimalDigitado = /^(\d+),(\d)(\d)$/.exec(bruto);
+        let dig = null;
+        if(soDigitos){
+          dig = bruto.replace(/^0+(?=\d)/, '');
+        }else if(comDecimalDigitado && e.inputType === 'insertText'){
+          dig = comDecimalDigitado[1] + comDecimalDigitado[3];
+        }
+        if(dig !== null && dig !== ''){
+          let formatado;
+          if(dig.length <= 2 && parseInt(dig, 10) <= 10){
+            formatado = String(parseInt(dig, 10)) + ',0';
+          }else{
+            formatado = dig.slice(0, -1) + ',' + dig.slice(-1);
+          }
+          const num = parseFloat(formatado.replace(',', '.'));
+          if(Number.isFinite(num) && num > 10) formatado = '10,0';
+          e.target.value = formatado;
+          a.notas[j] = formatado.replace(',', '.');
+          return;
+        }
+        const soInteiroVirgula = /^(\d+),$/.exec(bruto);
+        if(soInteiroVirgula){
+          e.target.value = soInteiroVirgula[1];
+          a.notas[j] = soInteiroVirgula[1];
+          return;
+        }
+        const texto = bruto.replace(',', '.').trim();
         // Mantém o valor digitado em memória durante a edição. A validação final
         // (limite 0 a 10 e uma casa decimal) continua no evento blur existente.
         a.notas[j] = texto;
@@ -4261,7 +4348,7 @@ function atualizarLinha(idx, tr){
   const base = 2 + estado.avaliacoes.length;
 
   const tdTotal = tr.children[base];
-  tdTotal.textContent = c.temNota ? c.notaFinal.toFixed(1).replace('.', ',') : '0,0';
+  tdTotal.textContent = c.temNota ? c.notaFinal.toFixed(1).replace('.', ',') : '—';
   tdTotal.className = 'col-total';
   
   const tdRecup = tr.children[base+1];
@@ -4269,7 +4356,7 @@ function atualizarLinha(idx, tr){
   configurarSelecaoGrade(tdRecup, idx, estado.avaliacoes.length);
   tdRecup.textContent = a.recuperacao ?? '';
   tdRecup.contentEditable = 'true';
-  tdRecup.dataset.placeholder = '0,0';
+  tdRecup.dataset.placeholder = '';
   tdRecup.dataset.vazio = tdRecup.textContent.trim() ? '0' : '1';
 
   tdRecup.onfocus = () => {
